@@ -1,9 +1,16 @@
+# ─── Coverage (must start before loading main.rb) ─────────────────────────────
+unless defined?(Coverage) && Coverage.running?
+  require 'coverage'
+  Coverage.start
+end
+
 # ─── Dependencies ─────────────────────────────────────────────────────────────
 require 'rspec'
 require 'rspec/core/formatters/base_formatter'
 require 'fileutils'
 require 'json'
 require 'open3'
+require 'rbconfig'
 require 'stringio'
 require 'tmpdir'
 
@@ -170,6 +177,14 @@ def capture_abort
   return aborted ? buffer.string : nil
 end
 
+def silence_stderr
+  original = $stderr
+  $stderr = StringIO.new
+  yield
+ensure
+  $stderr = original
+end
+
 def capture_stdout
   buffer = StringIO.new
   original = $stdout
@@ -226,7 +241,7 @@ def run_main(source, env = {}, fake_mobsf = nil)
                           .merge(env)
                           .reject { |_, value| value.nil? }
 
-    stdout_str, stderr_str, status = Open3.capture3(clean_env, "ruby #{MAIN_RB}")
+    stdout_str, stderr_str, status = launch_main(clean_env, workspace)
     outputs = {}
     File.readlines(env_file, chomp: true).reject(&:empty?).each do |line|
       key, value = line.split('=', 2)
@@ -263,7 +278,155 @@ def e2e_enabled?
   return ENV['MOBSFSCAN_E2E'] == '1'
 end
 
+# ─── Subprocess Coverage ──────────────────────────────────────────────────────
+# The ENV validation and end to end examples run main.rb in a child process, so
+# the guarded top-level code only executes there. A small helper preloaded with
+# `ruby -r` collects the child's line coverage of main.rb, and it is merged into
+# the report printed at the end of the run.
+COVERAGE_TMP = Dir.mktmpdir('mobsfscan_coverage')
+at_exit { FileUtils.rm_rf(COVERAGE_TMP) }
+
+CHILD_COVERAGE_HELPER = File.join(COVERAGE_TMP, 'child_coverage.rb')
+File.write(CHILD_COVERAGE_HELPER, <<~'RUBY')
+  require 'coverage'
+  require 'json'
+  Coverage.start
+
+  at_exit do
+    out = ENV['MOBSFSCAN_TEST_COVERAGE_OUT']
+    if out && !out.empty?
+      main = Coverage.result.select { |path, _| path.end_with?('/main.rb') }
+      File.write(out, JSON.generate(main))
+    end
+  end
+RUBY
+
+$subprocess_coverage = nil
+
+def merge_subprocess_coverage(path)
+  return unless File.file?(path)
+
+  JSON.parse(File.read(path)).each_value do |lines|
+    $subprocess_coverage ||= Array.new(lines.size)
+    lines.each_with_index do |count, i|
+      next if count.nil?
+
+      $subprocess_coverage[i] = $subprocess_coverage[i].to_i + count
+    end
+  end
+end
+
+# Runs main.rb the way the runner does. The absolute Ruby path keeps the launch
+# independent of the child's PATH, which the PATH examples take away.
+def launch_main(env, workspace)
+  coverage_out = File.join(workspace, 'coverage.json')
+  result = Open3.capture3(env.merge('MOBSFSCAN_TEST_COVERAGE_OUT' => coverage_out),
+                          RbConfig.ruby, '-r', CHILD_COVERAGE_HELPER, MAIN_RB)
+  merge_subprocess_coverage(coverage_out)
+  return result
+end
+
+# ─── Fake Toolchain Helper ────────────────────────────────────────────────────
+# A stand-in python3 for the ENV validation examples. It answers `-V` and
+# `-m venv`, and the virtualenv it creates holds a pip that installs nothing and
+# a mobsfscan that writes an empty report. The real toolchain never runs and
+# nothing reaches the network.
+def plant_fake_python(workspace)
+  bin = File.join(workspace, 'fake_bin')
+  FileUtils.mkdir_p(bin)
+  python = File.join(bin, 'python3')
+  File.write(python, <<~SH)
+    #!/bin/sh
+    if [ "$1" = "-V" ]; then
+      echo "Python 3.12.1"
+      exit 0
+    fi
+    if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then
+      /bin/mkdir -p "$3/bin"
+      printf '#!/bin/sh\\necho "Successfully installed mobsfscan-1.0.0"\\nexit 0\\n' > "$3/bin/pip"
+      cat > "$3/bin/mobsfscan" <<'EOF'
+    #!/bin/sh
+    if [ "$1" = "--version" ]; then
+      echo "mobsfscan: v1.0.0"
+      exit 0
+    fi
+    output=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-o" ]; then output="$2"; shift 2; else shift; fi
+    done
+    echo '{"errors": [], "mobsfscan_version": "1.0.0", "results": {}}' > "$output"
+    exit 0
+    EOF
+      /bin/chmod 755 "$3/bin/pip" "$3/bin/mobsfscan"
+      exit 0
+    fi
+    echo "unexpected python3 call: $*" >&2
+    exit 1
+  SH
+  FileUtils.chmod(0o755, python)
+
+  return bin
+end
+
+# Runs main.rb against the fake toolchain. Pass nil as a value to unset that
+# variable in the child, so the ambient environment cannot leak into a
+# missing-variable example.
+def run_step(env = {})
+  Dir.mktmpdir do |workspace|
+    step_temp = File.join(workspace, 'step_temp')
+    output_dir = File.join(workspace, 'output')
+    env_file = File.join(workspace, 'env_file')
+    FileUtils.mkdir_p([step_temp, output_dir])
+    FileUtils.touch(env_file)
+    fake_bin = plant_fake_python(workspace)
+
+    clean_env = INPUT_KEYS.each_with_object({}) { |key, acc| acc[key] = nil }
+                          .merge('PIP_EXTRA_INDEX_URL' => nil,
+                                 'AC_REPOSITORY_DIR' => SAMPLE_PROJECTS,
+                                 'AC_STEP_TEMP' => step_temp,
+                                 'AC_OUTPUT_DIR' => output_dir,
+                                 'AC_ENV_FILE_PATH' => env_file,
+                                 'AC_MOBSFSCAN_SOURCE_PATH' => 'clean',
+                                 'PATH' => [fake_bin, '/usr/bin', '/bin'].join(File::PATH_SEPARATOR))
+                          .merge(env)
+
+    stdout_str, stderr_str, status = launch_main(clean_env, workspace)
+    outputs = {}
+    File.readlines(env_file, chomp: true).reject(&:empty?).each do |line|
+      key, value = line.split('=', 2)
+      outputs[key] = value
+    end
+
+    yield({
+      stdout: stdout_str,
+      stderr: stderr_str,
+      success: status.success?,
+      outputs: outputs,
+      output_dir: output_dir,
+      workspace: workspace
+    })
+  end
+end
+
 # ─── Tests ────────────────────────────────────────────────────────────────────
+
+# ─── 0. Loading main.rb as a library ──────────────────────────────────────────
+RSpec.describe 'loading main.rb' do
+  it 'does not run the step when required' do
+    expect($step_temp).to be_nil
+    expect(defined?($report) ? $report : nil).to be_nil
+  end
+
+  it 'exits 0 and prints nothing when required by another script' do
+    stdout_str, stderr_str, status = Open3.capture3(
+      { 'AC_STEP_TEMP' => nil, 'AC_TEMP_DIR' => nil, 'AC_REPOSITORY_DIR' => nil },
+      RbConfig.ruby, '-e', "require #{MAIN_RB.inspect}; puts defined?(run_command)"
+    )
+    expect(status.success?).to be true
+    expect(stdout_str.strip).to eq('method')
+    expect(stderr_str).to be_empty
+  end
+end
 
 # ─── 1. env_has_key & env_default ─────────────────────────────────────────────
 RSpec.describe '#env_has_key' do
@@ -513,6 +676,316 @@ RSpec.describe '#run_command' do
   end
 end
 
+RSpec.describe '#run_command – arguments and errors' do
+  before { reset_inputs }
+  after { reset_inputs }
+
+  context 'positive path' do
+    it 'logs the command shell-escaped with the @@[command] tag' do
+      log = capture_stdout { run_command(['echo', 'My Project'], true) }
+      expect(log).to include('@@[command] echo My\\ Project')
+    end
+
+    it 'masks a configured index URL in the logged command' do
+      ENV['PIP_INDEX_URL'] = 'https://user:token@pypi.internal/simple'
+      log = capture_stdout { run_command(['echo', ENV['PIP_INDEX_URL']], true) }
+      expect(log).not_to include('token')
+      expect(log).to include('@@[command] echo ***')
+    end
+
+    it 'passes the environment and arguments as an array in a new process group' do
+      allow(Open3).to receive(:popen3).and_call_original
+      capture_stdout { run_command(['echo', 'a; rm -rf /'], true, nil, { 'VIRTUAL_ENV' => '/venv' }) }
+      expect(Open3).to have_received(:popen3)
+        .with({ 'VIRTUAL_ENV' => '/venv' }, 'echo', 'a; rm -rf /', pgroup: true)
+    end
+
+    it 'returns stderr of a successful command without aborting' do
+      result = nil
+      capture_stdout { result = run_command(['sh', '-c', 'echo note >&2'], false) }
+      expect(result).to eq(['', "note\n", 0])
+    end
+  end
+
+  context 'negative path' do
+    it 'aborts with the masked stderr when skip_abort is false' do
+      ENV['PIP_INDEX_URL'] = 'https://user:token@pypi.internal/simple'
+      message = nil
+      capture_stdout do
+        message = capture_abort { run_command(['sh', '-c', "echo #{ENV['PIP_INDEX_URL']} >&2; exit 4"], false) }
+      end
+      expect(message).to eq("@@[error] ***\n")
+    end
+
+    it 'aborts when the process cannot be reaped and reports no exit code' do
+      out_r, out_w = IO.pipe
+      err_r, err_w = IO.pipe
+      out_w.close
+      err_w.close
+      stdin = double('stdin', close: nil)
+      wait_thr = double('wait_thr', pid: 999_999)
+      allow(wait_thr).to receive(:join).with(nil).and_return(wait_thr)
+      allow(wait_thr).to receive(:join).with(REAP_TIMEOUT).and_return(nil)
+      allow(Open3).to receive(:popen3).and_return([stdin, out_r, err_r, wait_thr])
+
+      message = nil
+      capture_stdout { message = capture_abort { run_command(['/venv/bin/mobsfscan'], true) } }
+      expect(message).to include('`mobsfscan` could not be terminated on this runner')
+      expect(out_r).to be_closed
+      expect(err_r).to be_closed
+    end
+
+    it 'raises on a nil command' do
+      expect { capture_stdout { run_command(nil, true) } }.to raise_error(NoMethodError)
+    end
+
+    it 'raises on an empty command' do
+      expect { capture_stdout { run_command([], true) } }.to raise_error(ArgumentError)
+    end
+  end
+end
+
+# ─── 4a. monotonic_now ────────────────────────────────────────────────────────
+RSpec.describe '#monotonic_now' do
+  it 'returns seconds as a Float' do
+    expect(monotonic_now).to be_a(Float)
+  end
+
+  it 'never goes backwards and measures elapsed time' do
+    first = monotonic_now
+    sleep 0.05
+    second = monotonic_now
+    expect(second - first).to be >= 0.05
+  end
+
+  it 'reads the monotonic clock, not the wall clock' do
+    allow(Time).to receive(:now).and_return(Time.at(0))
+    expect(monotonic_now).to be > 0
+  end
+end
+
+# ─── 4b. read_stream ──────────────────────────────────────────────────────────
+RSpec.describe '#read_stream' do
+  context 'positive path' do
+    it 'returns a thread that appends every line to the buffer' do
+      reader, writer = IO.pipe
+      buffer = +''
+      thread = read_stream(reader, buffer)
+      expect(thread).to be_a(Thread)
+      writer.write("one\ntwo\nlast without newline")
+      writer.close
+      thread.join(5)
+      expect(buffer).to eq("one\ntwo\nlast without newline")
+      reader.close
+    end
+
+    it 'leaves the buffer empty for a stream with no output' do
+      reader, writer = IO.pipe
+      writer.close
+      buffer = +''
+      read_stream(reader, buffer).join(5)
+      expect(buffer).to eq('')
+      reader.close
+    end
+  end
+
+  context 'negative path' do
+    it 'swallows IOError from a stream closed before reading' do
+      reader, writer = IO.pipe
+      reader.close
+      writer.close
+      thread = read_stream(reader, +'')
+      expect { thread.join(5) }.not_to raise_error
+      expect(thread.alive?).to be false
+    end
+
+    it 'swallows Errno::EBADF' do
+      io = double('io')
+      allow(io).to receive(:each_line).and_raise(Errno::EBADF)
+      expect { read_stream(io, +'').join(5) }.not_to raise_error
+    end
+
+    it 'lets any other error surface when the thread is joined' do
+      io = double('io')
+      allow(io).to receive(:each_line).and_raise(RuntimeError, 'decode failure')
+      previous = Thread.report_on_exception
+      Thread.report_on_exception = false
+      thread = read_stream(io, +'')
+      expect { thread.join(5) }.to raise_error(RuntimeError, 'decode failure')
+    ensure
+      Thread.report_on_exception = previous
+    end
+
+    it 'fails in the thread on a nil stream' do
+      previous = Thread.report_on_exception
+      Thread.report_on_exception = false
+      thread = read_stream(nil, +'')
+      expect { thread.join(5) }.to raise_error(NoMethodError)
+    ensure
+      Thread.report_on_exception = previous
+    end
+  end
+end
+
+# ─── 4c. stop_readers ─────────────────────────────────────────────────────────
+RSpec.describe '#stop_readers' do
+  before do
+    stub_const('READER_DRAIN_TIMEOUT', 0.2)
+    stub_const('KILL_GRACE_TIMEOUT', 0.2)
+  end
+
+  context 'positive path' do
+    it 'leaves the streams open when every reader has finished' do
+      reader, writer = IO.pipe
+      writer.close
+      thread = read_stream(reader, +'')
+      thread.join(5)
+      stop_readers([thread], [reader])
+      expect(reader).not_to be_closed
+      reader.close
+    end
+
+    it 'handles an empty reader list' do
+      expect { stop_readers([], []) }.not_to raise_error
+    end
+  end
+
+  context 'negative path' do
+    it 'closes the streams so a reader blocked on an inherited pipe is released' do
+      reader, writer = IO.pipe
+      thread = read_stream(reader, +'')
+      started = monotonic_now
+      stop_readers([thread], [reader])
+      expect(monotonic_now - started).to be < 2
+      expect(reader).to be_closed
+      expect(thread.join(1)).not_to be_nil
+      writer.close
+    end
+
+    it 'kills a reader that does not stop after its stream is closed' do
+      stuck = Thread.new { sleep 30 }
+      stream = StringIO.new
+      stop_readers([stuck], [stream])
+      stuck.join(1)
+      expect(stuck.alive?).to be false
+      expect(stream).to be_closed
+    end
+
+    it 'raises on nil readers' do
+      expect { stop_readers(nil, []) }.to raise_error(NoMethodError)
+    end
+  end
+end
+
+# ─── 4d. kill_process_group ───────────────────────────────────────────────────
+RSpec.describe '#kill_process_group' do
+  before do
+    stub_const('KILL_GRACE_TIMEOUT', 0.5)
+    stub_const('KILL_POLL_INTERVAL', 0.05)
+  end
+
+  def spawn_group(*command)
+    pid = Process.spawn(*command, pgroup: true, out: File::NULL, err: File::NULL)
+    [pid, Process.detach(pid)]
+  end
+
+  context 'positive path' do
+    it 'terminates the whole group with TERM' do
+      pid, waiter = spawn_group('sleep', '30')
+      kill_process_group(pid)
+      expect(waiter.join(5).value.termsig).to eq(Signal.list['TERM'])
+    end
+
+    it 'stops after TERM once the group is gone' do
+      sent = []
+      allow(self).to receive(:signal_process_group) do |_pid, signal|
+        sent << signal
+        signal == 'TERM'
+      end
+      kill_process_group(4321)
+      expect(sent).to eq(['TERM', 0])
+    end
+  end
+
+  context 'negative path' do
+    it 'escalates to KILL when the group ignores TERM' do
+      pid, waiter = spawn_group('sh', '-c', 'trap "" TERM; sleep 30')
+      sleep 0.2
+      kill_process_group(pid)
+      expect(waiter.join(5).value.termsig).to eq(Signal.list['KILL'])
+    end
+
+    it 'sends KILL only after the grace period' do
+      sent = []
+      allow(self).to receive(:signal_process_group) do |_pid, signal|
+        sent << signal
+        true
+      end
+      started = monotonic_now
+      kill_process_group(4321)
+      expect(monotonic_now - started).to be >= 0.5
+      expect(sent.first).to eq('TERM')
+      expect(sent.last).to eq('KILL')
+      expect(sent.count('KILL')).to eq(1)
+    end
+
+    it 'does nothing more when the group is already gone' do
+      sent = []
+      allow(self).to receive(:signal_process_group) do |_pid, signal|
+        sent << signal
+        false
+      end
+      kill_process_group(4321)
+      expect(sent).to eq(['TERM'])
+    end
+
+    it 'raises on a nil pid' do
+      expect { kill_process_group(nil) }.to raise_error(NoMethodError)
+    end
+  end
+end
+
+# ─── 4e. signal_process_group ─────────────────────────────────────────────────
+RSpec.describe '#signal_process_group' do
+  context 'positive path' do
+    it 'returns true for a live group' do
+      pid = Process.spawn('sleep', '30', pgroup: true)
+      waiter = Process.detach(pid)
+      expect(signal_process_group(pid, 0)).to be true
+      Process.kill('KILL', -pid)
+      waiter.join(5)
+    end
+
+    it 'signals the group, not just the leader' do
+      allow(Process).to receive(:kill).and_return(1)
+      signal_process_group(1234, 'TERM')
+      expect(Process).to have_received(:kill).with('TERM', -1234)
+    end
+  end
+
+  context 'negative path' do
+    it 'returns false when the group no longer exists' do
+      pid = Process.spawn('true', pgroup: true)
+      Process.wait(pid)
+      expect(signal_process_group(pid, 0)).to be false
+    end
+
+    it 'returns false when the runner is not allowed to signal the group' do
+      allow(Process).to receive(:kill).and_raise(Errno::EPERM)
+      expect(signal_process_group(1234, 'TERM')).to be false
+    end
+
+    it 'raises on an unknown signal name' do
+      pid = Process.spawn('sleep', '30', pgroup: true)
+      waiter = Process.detach(pid)
+      expect { signal_process_group(pid, 'NOPE') }.to raise_error(ArgumentError)
+    ensure
+      Process.kill('KILL', -pid)
+      waiter.join(5)
+    end
+  end
+end
+
 # ─── 5. get_source_path ───────────────────────────────────────────────────────
 RSpec.describe '#get_source_path' do
   before { reset_inputs }
@@ -683,6 +1156,101 @@ RSpec.describe '#get_scan_timeout' do
       ENV['AC_MOBSFSCAN_TIMEOUT'] = '1e3'
       expect { get_scan_timeout }.to raise_error(SystemExit)
     end
+
+    it 'aborts on a negative value and names it' do
+      ENV['AC_MOBSFSCAN_TIMEOUT'] = '-30'
+      expect(capture_abort { get_scan_timeout }).to include('Invalid timeout `-30`')
+    end
+
+    it 'falls back to the default when the input is empty' do
+      ENV['AC_MOBSFSCAN_TIMEOUT'] = ''
+      expect(get_scan_timeout).to eq(900)
+    end
+  end
+end
+
+# ─── 9a. get_enum_input ───────────────────────────────────────────────────────
+RSpec.describe '#get_enum_input' do
+  before { ENV.delete('MOBSFSCAN_TEST_KEY') }
+  after { ENV.delete('MOBSFSCAN_TEST_KEY') }
+
+  context 'positive path' do
+    it 'returns an allowed value, trimmed and downcased' do
+      ENV['MOBSFSCAN_TEST_KEY'] = '  Android '
+      expect(get_enum_input('MOBSFSCAN_TEST_KEY', 'auto', SCAN_TYPES, 'scan type')).to eq('android')
+    end
+
+    it 'returns the default when the key is missing' do
+      expect(get_enum_input('MOBSFSCAN_TEST_KEY', 'auto', SCAN_TYPES, 'scan type')).to eq('auto')
+    end
+
+    it 'returns the default when the value is empty' do
+      ENV['MOBSFSCAN_TEST_KEY'] = ''
+      expect(get_enum_input('MOBSFSCAN_TEST_KEY', 'auto', SCAN_TYPES, 'scan type')).to eq('auto')
+    end
+  end
+
+  context 'negative path' do
+    it 'aborts naming the label, the value and the allowed values' do
+      ENV['MOBSFSCAN_TEST_KEY'] = 'Windows'
+      message = capture_abort { get_enum_input('MOBSFSCAN_TEST_KEY', 'auto', SCAN_TYPES, 'scan type') }
+      expect(message).to eq("@@[error] Invalid scan type `windows`. Supported values: auto, android, ios.\n")
+    end
+
+    it 'aborts on a whitespace-only value instead of using the default' do
+      ENV['MOBSFSCAN_TEST_KEY'] = '   '
+      expect { get_enum_input('MOBSFSCAN_TEST_KEY', 'auto', SCAN_TYPES, 'scan type') }
+        .to raise_error(SystemExit)
+    end
+
+    it 'raises on a nil default when the key is missing' do
+      expect { get_enum_input('MOBSFSCAN_TEST_KEY', nil, SCAN_TYPES, 'scan type') }
+        .to raise_error(NoMethodError)
+    end
+  end
+end
+
+# ─── 9b. get_positive_number_input ────────────────────────────────────────────
+RSpec.describe '#get_positive_number_input' do
+  before { ENV.delete('MOBSFSCAN_TEST_KEY') }
+  after { ENV.delete('MOBSFSCAN_TEST_KEY') }
+
+  context 'positive path' do
+    it 'returns the value as an Integer' do
+      ENV['MOBSFSCAN_TEST_KEY'] = ' 45 '
+      expect(get_positive_number_input('MOBSFSCAN_TEST_KEY', 900, 'timeout')).to eq(45)
+    end
+
+    it 'returns the default when the key is missing' do
+      expect(get_positive_number_input('MOBSFSCAN_TEST_KEY', 900, 'timeout')).to eq(900)
+    end
+
+    it 'returns the default when the value is empty' do
+      ENV['MOBSFSCAN_TEST_KEY'] = ''
+      expect(get_positive_number_input('MOBSFSCAN_TEST_KEY', 900, 'timeout')).to eq(900)
+    end
+  end
+
+  context 'negative path' do
+    it 'aborts naming the label and the value' do
+      ENV['MOBSFSCAN_TEST_KEY'] = '2.5'
+      message = capture_abort { get_positive_number_input('MOBSFSCAN_TEST_KEY', 900, 'advance timeout') }
+      expect(message).to eq("@@[error] Invalid advance timeout `2.5`. " \
+                            "A positive whole number of seconds is expected.\n")
+    end
+
+    it 'aborts on zero' do
+      ENV['MOBSFSCAN_TEST_KEY'] = '0'
+      expect { get_positive_number_input('MOBSFSCAN_TEST_KEY', 900, 'timeout') }.to raise_error(SystemExit)
+    end
+
+    it 'aborts when the default itself is not positive' do
+      expect { get_positive_number_input('MOBSFSCAN_TEST_KEY', 0, 'timeout') }.to raise_error(SystemExit)
+    end
+
+    it 'aborts on a nil default when the key is missing' do
+      expect { get_positive_number_input('MOBSFSCAN_TEST_KEY', nil, 'timeout') }.to raise_error(SystemExit)
+    end
   end
 end
 
@@ -845,6 +1413,164 @@ RSpec.describe '#venv_environment' do
       environment = venv_environment('/venv')
       expect(environment['PYTHONPATH']).to be_nil
       expect(environment['PYTHONHOME']).to be_nil
+    end
+
+    it 'keeps the runner PATH after the virtualenv bin directory' do
+      original = ENV['PATH']
+      ENV['PATH'] = '/usr/bin:/bin'
+      expect(venv_environment('/venv')['PATH']).to eq("/venv/bin#{File::PATH_SEPARATOR}/usr/bin:/bin")
+    ensure
+      ENV['PATH'] = original
+    end
+
+    it 'turns off the pip version check' do
+      expect(venv_environment('/venv')['PIP_DISABLE_PIP_VERSION_CHECK']).to eq('1')
+    end
+  end
+
+  context 'negative path – PATH missing or empty' do
+    it 'leaves only the virtualenv bin directory when PATH is missing' do
+      original = ENV['PATH']
+      ENV.delete('PATH')
+      expect(venv_environment('/venv')['PATH']).to eq("/venv/bin#{File::PATH_SEPARATOR}")
+    ensure
+      ENV['PATH'] = original
+    end
+
+    it 'leaves only the virtualenv bin directory when PATH is empty' do
+      original = ENV['PATH']
+      ENV['PATH'] = ''
+      expect(venv_environment('/venv')['PATH']).to eq("/venv/bin#{File::PATH_SEPARATOR}")
+    ensure
+      ENV['PATH'] = original
+    end
+
+    it 'builds a relative bin directory for a nil virtualenv path' do
+      expect(venv_environment(nil)['PATH']).to start_with("/bin#{File::PATH_SEPARATOR}")
+      expect(venv_environment(nil)['VIRTUAL_ENV']).to be_nil
+    end
+  end
+end
+
+# ─── 14a. get_python_executable ───────────────────────────────────────────────
+RSpec.describe '#get_python_executable' do
+  def stub_python(stdout_str, stderr_str, exit_code)
+    calls = []
+    allow(self).to receive(:run_command) do |*args|
+      calls << args
+      [stdout_str, stderr_str, exit_code]
+    end
+    calls
+  end
+
+  context 'positive path' do
+    it 'asks python3 for its version without aborting on failure' do
+      calls = stub_python("Python 3.12.1\n", '', 0)
+      capture_stdout { expect(get_python_executable).to eq('python3') }
+      expect(calls).to eq([[['python3', '-V'], true]])
+    end
+
+    it 'logs the version found' do
+      stub_python("Python 3.12.1\n", '', 0)
+      expect(capture_stdout { get_python_executable }).to include('Using python3 3.12.1')
+    end
+
+    it 'reads the version from stderr, where older Pythons print it' do
+      stub_python('', "Python 3.11.4\n", 0)
+      expect(capture_stdout { get_python_executable }).to include('Using python3 3.11.4')
+    end
+
+    it 'does not warn about a recent Python' do
+      stub_python("Python 3.10.0\n", '', 0)
+      expect(capture_stdout { get_python_executable }).not_to include('@@[warning]')
+    end
+
+    it 'warns about a Python older than 3.10 but carries on' do
+      stub_python("Python 3.8.18\n", '', 0)
+      log = capture_stdout { expect(get_python_executable).to eq('python3') }
+      expect(log).to include('@@[warning] Python 3.8.18 is older than 3.10')
+    end
+
+    it 'carries on without a warning when the version cannot be read' do
+      stub_python('', '', 0)
+      log = capture_stdout { expect(get_python_executable).to eq('python3') }
+      expect(log).to include('Using python3 ')
+      expect(log).not_to include('@@[warning]')
+    end
+  end
+
+  context 'negative path' do
+    it 'aborts when python3 exits with an error' do
+      stub_python('', 'python3: command not found', 127)
+      message = nil
+      capture_stdout { message = capture_abort { get_python_executable } }
+      expect(message).to include('python3 was not found on this runner')
+    end
+
+    it 'raises SystemExit' do
+      stub_python('', '', 1)
+      expect { capture_stdout { silence_stderr { get_python_executable } } }.to raise_error(SystemExit)
+    end
+  end
+end
+
+# ─── 14b. create_virtualenv ───────────────────────────────────────────────────
+RSpec.describe '#create_virtualenv' do
+  def stub_venv(stderr_str, exit_code)
+    calls = []
+    allow(self).to receive(:run_command) do |*args|
+      calls << args
+      ['', stderr_str, exit_code]
+    end
+    calls
+  end
+
+  context 'positive path' do
+    it 'runs python -m venv with the venv timeout and returns the path' do
+      Dir.mktmpdir do |dir|
+        venv = File.join(dir, 'mobsfscan-venv')
+        calls = stub_venv('', 0)
+        expect(create_virtualenv('python3', venv)).to eq(venv)
+        expect(calls).to eq([[['python3', '-m', 'venv', venv], true, VENV_TIMEOUT]])
+      end
+    end
+
+    it 'removes a leftover virtualenv first' do
+      Dir.mktmpdir do |dir|
+        venv = File.join(dir, 'mobsfscan-venv')
+        FileUtils.mkdir_p(File.join(venv, 'bin'))
+        File.write(File.join(venv, 'bin', 'stale'), 'x')
+        stub_venv('', 0)
+        create_virtualenv('python3', venv)
+        expect(File.exist?(venv)).to be false
+      end
+    end
+  end
+
+  context 'negative path' do
+    it 'aborts naming the path and the venv module, with stderr' do
+      Dir.mktmpdir do |dir|
+        venv = File.join(dir, 'mobsfscan-venv')
+        stub_venv('No module named venv', 1)
+        message = capture_abort { create_virtualenv('python3', venv) }
+        expect(message).to include("Could not create a Python virtualenv at #{venv}")
+        expect(message).to include('`venv` module')
+        expect(message).to include('No module named venv')
+      end
+    end
+
+    it 'raises SystemExit' do
+      Dir.mktmpdir do |dir|
+        stub_venv('', 1)
+        expect { silence_stderr { create_virtualenv('python3', File.join(dir, 'venv')) } }
+          .to raise_error(SystemExit)
+      end
+    end
+
+    it 'raises on a nil virtualenv path before running anything' do
+      calls = stub_venv('', 0)
+      expect { create_virtualenv('python3', nil) }.to raise_error(TypeError)
+      expect(calls).to be_empty
     end
   end
 end
@@ -1767,6 +2493,275 @@ RSpec.describe 'main.rb advance mode end to end' do
   end
 end
 
+# ─── 29. Empty and nil inputs ─────────────────────────────────────────────────
+# An input the runner passes as an empty string behaves like an unset one.
+RSpec.describe 'empty and nil inputs' do
+  before { reset_inputs }
+  after { reset_inputs }
+
+  it '#env_has_key raises TypeError for a nil key' do
+    expect { env_has_key(nil) }.to raise_error(TypeError)
+  end
+
+  it '#env_default returns an empty string, not the default, for a whitespace-only value' do
+    ENV['AC_MOBSFSCAN_SCAN_TYPE'] = '   '
+    expect(env_default('AC_MOBSFSCAN_SCAN_TYPE', 'auto')).to eq('')
+  end
+
+  it '#get_step_temp falls back to AC_TEMP_DIR when AC_STEP_TEMP is empty' do
+    ENV['AC_STEP_TEMP'] = ''
+    ENV['AC_TEMP_DIR'] = '/tmp/build-temp'
+    expect(get_step_temp).to eq('/tmp/build-temp/appcircle_mobsfscan')
+  end
+
+  it '#get_step_temp aborts when both variables are empty' do
+    ENV['AC_STEP_TEMP'] = ''
+    ENV['AC_TEMP_DIR'] = ''
+    expect(capture_abort { get_step_temp }).to include('Missing AC_STEP_TEMP or AC_TEMP_DIR.')
+  end
+
+  it '#abort_script still aborts on a nil message' do
+    expect(capture_abort { abort_script(nil) }).to eq("@@[error] \n")
+  end
+
+  it '#mask_secrets returns an empty string for nil' do
+    ENV['PIP_INDEX_URL'] = 'https://user:token@pypi.internal/simple'
+    expect(mask_secrets(nil)).to eq('')
+  end
+
+  it '#mask_secrets ignores an empty PIP_INDEX_URL' do
+    ENV['PIP_INDEX_URL'] = ''
+    expect(mask_secrets('pip install')).to eq('pip install')
+  end
+
+  it '#get_source_path uses the repository directory when the input is empty' do
+    Dir.mktmpdir do |repo|
+      $repository_path = repo
+      ENV['AC_MOBSFSCAN_SOURCE_PATH'] = ''
+      expect(get_source_path).to eq(File.expand_path(repo))
+    end
+  end
+
+  it '#get_source_path raises when neither the input nor the repository is set' do
+    expect { get_source_path }.to raise_error(TypeError)
+  end
+
+  it '#get_scan_type falls back to auto when the input is empty' do
+    ENV['AC_MOBSFSCAN_SCAN_TYPE'] = ''
+    expect(get_scan_type).to eq('auto')
+  end
+
+  it '#get_severity_threshold falls back to critical when the input is empty' do
+    ENV['AC_MOBSFSCAN_SEVERITY_THRESHOLD'] = ''
+    expect(get_severity_threshold).to eq('critical')
+  end
+
+  it '#get_scan_mode falls back to light when the input is empty' do
+    ENV['AC_MOBSFSCAN_SCAN_MODE'] = ''
+    expect(get_scan_mode).to eq('light')
+  end
+
+  it '#get_minimum_score falls back to 0 when the input is empty' do
+    ENV['AC_MOBSFSCAN_MIN_SCORE'] = ''
+    expect(get_minimum_score).to eq(0)
+  end
+
+  it '#get_minimum_score aborts on a negative score' do
+    ENV['AC_MOBSFSCAN_MIN_SCORE'] = '-1'
+    expect(capture_abort { get_minimum_score }).to include('Invalid minimum security score `-1`')
+  end
+
+  it '#get_output_formats falls back to sarif when the input is empty' do
+    ENV['AC_MOBSFSCAN_OUTPUT_FORMATS'] = ''
+    expect(get_output_formats).to eq(%w[sarif])
+  end
+
+  it '#get_config_path returns nil when the input is empty' do
+    ENV['AC_MOBSFSCAN_CONFIG_PATH'] = ''
+    expect(get_config_path('/tmp')).to be_nil
+  end
+
+  it '#get_config_path raises on a nil source path with a relative input' do
+    ENV['AC_MOBSFSCAN_CONFIG_PATH'] = '.mobsf'
+    expect { get_config_path(nil) }.to raise_error(TypeError)
+  end
+
+  it '#get_extra_parameters returns no arguments when the input is empty' do
+    ENV['AC_MOBSFSCAN_EXTRA_PARAMETERS'] = ''
+    expect(get_extra_parameters).to eq([])
+  end
+
+  it '#get_extra_parameters returns no arguments for a whitespace-only input' do
+    ENV['AC_MOBSFSCAN_EXTRA_PARAMETERS'] = '   '
+    expect(get_extra_parameters).to eq([])
+  end
+end
+
+# ─── 30. ENV validation (subprocess) ──────────────────────────────────────────
+# main.rb runs in a child process against the fake python3 from
+# plant_fake_python, so the light scan completes without the real toolchain.
+RSpec.describe 'ENV validation' do
+  def log_of(result)
+    result[:stdout] + result[:stderr]
+  end
+
+  context 'baseline' do
+    it 'completes the light scan against the fake toolchain' do
+      run_step do |result|
+        expect(result[:success]).to be(true), log_of(result)
+        expect(result[:stdout]).to include('Using python3 3.12.1')
+        expect(result[:stdout]).to include('mobsfscan found nothing that breaks the pipeline')
+      end
+    end
+  end
+
+  context 'AC_OUTPUT_DIR' do
+    it 'publishes the report when set' do
+      run_step do |result|
+        expect(result[:success]).to be(true), log_of(result)
+        expect(result[:stdout]).to include("Publishing mobsf-source-code-analyze.sarif to #{result[:output_dir]}")
+        expect(File.file?(File.join(result[:output_dir], 'mobsf-source-code-analyze.sarif'))).to be true
+      end
+    end
+
+    it 'warns and still succeeds when missing, without publishing the report' do
+      run_step({ 'AC_OUTPUT_DIR' => nil }) do |result|
+        expect(result[:success]).to be(true), log_of(result)
+        expect(result[:stdout]).to include('@@[warning] AC_OUTPUT_DIR is not set, the reports are not published')
+        expect(Dir.children(result[:output_dir])).to be_empty
+        expect(result[:outputs]['AC_MOBSFSCAN_WORST_LEVEL']).to eq('none')
+      end
+    end
+
+    it 'fails with a non-zero exit when empty' do
+      run_step({ 'AC_OUTPUT_DIR' => '' }) do |result|
+        expect(result[:success]).to be false
+        expect(result[:stderr]).to match(/@@\[error\] No such file or directory/)
+        expect(result[:outputs]).to be_empty
+      end
+    end
+
+    it 'is not needed when AC_MOBSFSCAN_SAVE_REPORT is false' do
+      run_step({ 'AC_OUTPUT_DIR' => '', 'AC_MOBSFSCAN_SAVE_REPORT' => 'false' }) do |result|
+        expect(result[:success]).to be(true), log_of(result)
+        expect(result[:stdout]).not_to include('Publishing')
+      end
+    end
+  end
+
+  context 'AC_ENV_FILE_PATH' do
+    it 'exports the step outputs when set' do
+      run_step do |result|
+        expect(result[:success]).to be(true), log_of(result)
+        expect(result[:outputs]).to include('AC_MOBSFSCAN_FINDING_COUNT' => '0',
+                                            'AC_MOBSFSCAN_WORST_LEVEL' => 'none')
+      end
+    end
+
+    it 'warns and still succeeds when missing, without exporting outputs' do
+      run_step({ 'AC_ENV_FILE_PATH' => nil }) do |result|
+        expect(result[:success]).to be(true), log_of(result)
+        expect(result[:stdout]).to include('@@[warning] AC_ENV_FILE_PATH is not set, the step outputs are not exported.')
+        expect(result[:outputs]).to be_empty
+      end
+    end
+
+    it 'fails with a non-zero exit when empty' do
+      run_step({ 'AC_ENV_FILE_PATH' => '' }) do |result|
+        expect(result[:success]).to be false
+        expect(result[:stderr]).to match(/@@\[error\] No such file or directory/)
+      end
+    end
+
+    it 'fails with a non-zero exit when its directory does not exist' do
+      run_step({ 'AC_ENV_FILE_PATH' => '/nonexistent/dir/env' }) do |result|
+        expect(result[:success]).to be false
+        expect(result[:stderr]).to include('/nonexistent/dir/env')
+      end
+    end
+  end
+
+  context 'PATH' do
+    it 'finds python3 through PATH' do
+      run_step do |result|
+        expect(result[:success]).to be(true), log_of(result)
+        expect(result[:stdout]).to include('@@[command] python3 -V')
+      end
+    end
+
+    it 'fails naming python3 when PATH is empty' do
+      run_step({ 'PATH' => '' }) do |result|
+        expect(result[:success]).to be false
+        expect(result[:stderr]).to include('@@[error] python3 was not found on this runner.')
+        expect(result[:outputs]).to be_empty
+      end
+    end
+
+    it 'fails naming python3 when PATH holds no python3' do
+      Dir.mktmpdir do |empty_dir|
+        run_step({ 'PATH' => empty_dir }) do |result|
+          expect(result[:success]).to be false
+          expect(result[:stderr]).to include('@@[error] python3 was not found on this runner.')
+        end
+      end
+    end
+
+    # With PATH unset, Ruby falls back to its built-in search path
+    # (/usr/local/bin:/usr/bin:/bin:.), which would find the runner's real
+    # python3 and install mobsfscan from the network. The child therefore gets a
+    # failing input after PATH is read, so the example shows that a missing PATH
+    # does not stop main.rb on its own without running any toolchain.
+    it 'does not abort on a missing PATH before reaching the inputs' do
+      run_step({ 'PATH' => nil, 'AC_MOBSFSCAN_SCAN_TYPE' => 'windows' }) do |result|
+        expect(result[:success]).to be false
+        expect(result[:stderr]).to include('@@[error] Invalid scan type `windows`')
+        expect(result[:stdout]).not_to include('python3')
+      end
+    end
+  end
+end
+
+# ─── Coverage Report ──────────────────────────────────────────────────────────
+def print_coverage_report
+  return unless defined?(Coverage) && Coverage.running?
+
+  result = begin
+    Coverage.result(stop: false, clear: false)
+  rescue ArgumentError
+    Coverage.result
+  end
+
+  data = result[MAIN_RB] || result[File.realpath(MAIN_RB)]
+  return puts("\nCoverage: main.rb not found in results") unless data
+
+  if $subprocess_coverage
+    data = data.each_with_index.map do |count, i|
+      count.nil? ? nil : count + $subprocess_coverage[i].to_i
+    end
+  end
+
+  lines     = data.each_with_index.reject { |c, _| c.nil? }
+  total     = lines.size
+  covered   = lines.count { |c, _| c.to_i > 0 }
+  pct       = total.positive? ? (covered * 100.0 / total).round(1) : 100.0
+  uncovered = lines.select { |c, _| c.to_i == 0 }.map { |_, i| i + 1 }
+
+  color = pct == 100 ? "\e[32;1m" : pct >= 80 ? "\e[33m" : "\e[31m"
+  bar_filled = (pct / 5).round
+  bar = "\e[32m" + '█' * bar_filled + "\e[90m" + '░' * (20 - bar_filled) + "\e[0m"
+
+  puts "\n\e[90m#{'═' * 72}\e[0m"
+  puts '  Coverage Report'
+  puts "\e[90m#{'─' * 72}\e[0m"
+  puts "  main.rb  #{bar}  #{color}#{pct}%\e[0m  (#{covered}/#{total} lines)"
+  if uncovered.any? && uncovered.size <= 20
+    puts "  Uncovered lines: \e[90m#{uncovered.join(', ')}\e[0m"
+  elsif uncovered.any?
+    puts "  Uncovered lines: \e[90m#{uncovered.first(15).join(', ')} … (+#{uncovered.size - 15} more)\e[0m"
+  end
+  puts "\e[90m#{'═' * 72}\e[0m"
+end
+
 # ─── Runner ───────────────────────────────────────────────────────────────────
 if __FILE__ == $PROGRAM_NAME
   RSpec.configure do |config|
@@ -1775,5 +2770,7 @@ if __FILE__ == $PROGRAM_NAME
     config.order  = :defined
   end
 
-  exit RSpec::Core::Runner.run(['--order', 'defined'])
+  exit_code = RSpec::Core::Runner.run(['--order', 'defined'])
+  print_coverage_report
+  exit exit_code
 end
