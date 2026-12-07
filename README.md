@@ -159,6 +159,10 @@ Bundler needed.
 ruby test/test_main.rb
 ```
 
+A line coverage report for `main.rb` is printed at the end of the run. The environment variable
+examples run `main.rb` against a stand-in `python3`, so they need no network and never install
+mobsfscan.
+
 The end to end examples run `main.rb` the way the runner does and need `python3` plus a package
 index. They are opt in, and a local wheel directory keeps them from installing from pypi.org on
 every example:
